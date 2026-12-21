@@ -7,8 +7,8 @@
 
 #include <ArduinoJson.h>
 #include <memory>
-#include <mbedtls/md.h>
 #include <mbedtls/base64.h>
+#include <psa/crypto.h>
 #include <sys/time.h>
 
 // 设备日志（与 EmailService 一致，指向全局唯一实例）。
@@ -55,15 +55,28 @@ static String base64Encode(const uint8_t* data, size_t len) {
 }
 
 static String computeHmacSha256Base64(const String& key, const String& data) {
+  // 用 PSA Crypto 计算 HMAC-SHA256：Mbed TLS 4.x 已移除 mbedtls_md_hmac_* 系列，
+  // PSA 接口在 3.x / 4.x 都存在，本地与 CI（滚动 stable 平台）行为一致。
+  if (psa_crypto_init() != PSA_SUCCESS) return "";
+
+  psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&attrs, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  psa_set_key_type(&attrs, PSA_KEY_TYPE_HMAC);
+  psa_set_key_bits(&attrs, key.length() * 8);
+
+  psa_key_id_t keyId = 0;
+  if (psa_import_key(&attrs, (const uint8_t*)key.c_str(), key.length(), &keyId) != PSA_SUCCESS)
+    return "";
+
   uint8_t hmacResult[32];
-  mbedtls_md_context_t ctx;
-  mbedtls_md_init(&ctx);
-  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
-  mbedtls_md_hmac_starts(&ctx, (const unsigned char*)key.c_str(), key.length());
-  mbedtls_md_hmac_update(&ctx, (const unsigned char*)data.c_str(), data.length());
-  mbedtls_md_hmac_finish(&ctx, hmacResult);
-  mbedtls_md_free(&ctx);
-  return base64Encode(hmacResult, 32);
+  size_t hmacLen = 0;
+  psa_status_t st = psa_mac_compute(keyId, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                                    (const uint8_t*)data.c_str(), data.length(),
+                                    hmacResult, sizeof(hmacResult), &hmacLen);
+  psa_destroy_key(keyId);
+  if (st != PSA_SUCCESS || hmacLen != sizeof(hmacResult)) return "";
+  return base64Encode(hmacResult, hmacLen);
 }
 
 static String dingtalkSign(const String& secret, int64_t timestamp) {
