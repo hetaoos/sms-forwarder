@@ -69,6 +69,35 @@ String parseIccidResp(const String &resp) {
   return "";
 }
 
+// 解析 AT+CGSN[=1] 响应里的 IMEI。不同模组可能返回 "+CGSN: <imei>" 或裸数字，
+// 响应中也可能带命令回显与 OK；逐行取首个 15 位纯数字串，取不到返回空串。
+String parseImeiResp(const String &resp) {
+  String lines = resp;
+  lines.replace("\r", "\n");
+  int start = 0;
+  while (start < (int)lines.length()) {
+    int end = lines.indexOf('\n', start);
+    if (end < 0) end = lines.length();
+    String line = lines.substring(start, end);
+    start = end + 1;
+    line.trim();
+    if (!line.length()) continue;
+    int colon = line.indexOf(':');
+    String body = colon >= 0 ? line.substring(colon + 1) : line;
+    body.replace("\"", "");
+    body.trim();
+    String digits;
+    for (unsigned int i = 0; i < body.length(); i++) {
+      char c = body.charAt(i);
+      if (c >= '0' && c <= '9') digits += c;
+      else if (digits.length()) break;
+      else if (c != ' ' && c != '\t') break;
+    }
+    if (digits.length() == 15) return digits;
+  }
+  return "";
+}
+
 // 32 位 FNV-1a 哈希：短信正文指纹（去重键的一部分）
 uint32_t textHash(const String &s) {
   uint32_t h = 2166136261u;
@@ -1903,12 +1932,13 @@ void SmsService::pollInit(uint8_t port) {
         if (now >= m.nextIdMs) {
           m.nextIdMs = now + cfg::kModemIdStepMs;
           switch (m.idStep) {
-            case 0: {  // 模组 IMEI AT+CGSN
-              if (at("AT+CGSN", cfg::kSmsCmdTimeoutMs)) {
-                String s = resp; s.replace("\r", ""); s.replace("\n", "");
-                int ok = s.indexOf("OK"); if (ok >= 0) s = s.substring(0, ok);
-                s.trim(); m.imei = s;
-              }
+            case 0: {  // 模组 IMEI：优先 AT+CGSN=1，未拿到有效 IMEI 再回退 AT+CGSN
+              String imei;
+              if (at("AT+CGSN=1", cfg::kSmsCmdTimeoutMs))
+                imei = parseImeiResp(resp);
+              if (!imei.length() && at("AT+CGSN", cfg::kSmsCmdTimeoutMs))
+                imei = parseImeiResp(resp);
+              if (imei.length()) m.imei = imei;
               break;
             }
             case 1: {  // 本机号码（SIM 号码）AT+CNUM，取第二个引号串（number）
